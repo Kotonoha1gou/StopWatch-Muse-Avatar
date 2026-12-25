@@ -1,0 +1,9 @@
+{
+  "components/muse/CMakeLists.txt": "0cd01ddbed5a7716dcc686586ddc034c6af1368d53326f4100bb3af0f83e8440",
+  "components/muse/muse_chat_session.cpp": "b4c7bc2e730ae5600b292f8806057e21359afca93b76e2f665c95185659d682c",
+  "tests/test_muse_chat_session.py": "0c6a082cc38acbb681e2a736c586a3b553a769cc5816ccabcbe8e7b08b0bdf5d",
+  "components/muse/muse_voice.c": "3da6ca14c6fbef2b0a47c4fdba8e3e9821242edc1fa9ab13fbc82386ce25d6e6",
+  "components/muse/muse_ui.c": "8f7255019b228b316a36fb792f5411ed7fd44a22b61c8d30dc0c07bfebd86052",
+  "components/muse/boards/board_m5stack_stopwatch.c": "ab2b9aa6bb3da5077381acf80d9ceeb972b81fb52268ee56b19a567b296b4a21",
+  "main/muse_glue.c": "cde6e06cd99b86aae96650ab037bc61e95fd920b2bdfc3cc9b43106987a78259"
+}

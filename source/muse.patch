@@ -1,0 +1,1137 @@
+--- a/components/muse/CMakeLists.txt
++++ b/components/muse/CMakeLists.txt
+@@ -109,7 +109,7 @@
+         list(APPEND srcs "muse_lv_mem.c")
+     endif()
+     if(CONFIG_MUSE_VOICE_SESSION)
+-        list(APPEND srcs "muse_chat.c" "muse_account_api.c" "muse_chat_session.cpp" "muse_options_json.c")
++        list(APPEND srcs "muse_chat.c" "muse_account_api.c" "muse_chat_session.cpp" "muse_options_json.c" "chibi_provider.cpp")
+         list(APPEND embed "test_reply.mp3")   # muse_chat_mp3_selftest
+         if(CONFIG_MUSE_RESEND_NOTES)
+             list(APPEND srcs "muse_resend.c")   # when a note that didn't send goes again
+@@ -403,7 +403,8 @@
+ endif()
+ 
+ set(muse_priv_requires
+-    muse_restart secure_random
++    # Modified by KotoBox for the StopWatch local PCM provider.
++    chibi_tts esp_rom muse_restart secure_random
+     esp_timer esp_driver_usb_serial_jtag esp_psram nvs_flash esp_pm esp_event esp_netif
+     bt esp-tls mbedtls esp_app_format esp_http_client network_proxy
+     noise_core noise_device_key_auth minimp3 muse_vstream tinyh264 libvpx_vp8 muse_mirror muse_gadget_ble capabilities_registry
+--- a/components/muse/muse_chat_session.cpp
++++ b/components/muse/muse_chat_session.cpp
+@@ -88,6 +88,8 @@
+ #include "muse_chat_priv.h"
+ #include "muse_options.h"
+ #include "muse_tts.h"
++// Modified by KotoBox: StopWatch chibi-tts, 24 kHz mono PCM with captions.
++#include "chibi_provider.h"
+ #include "sdkconfig.h"
+ #if CONFIG_MUSE_DICTATION_FIELD
+ #include "muse_link.h"
+@@ -132,11 +134,11 @@
+ #define SUB_LINE_MAX (256 * 1024)          /* an event line grows its buffer up to this */
+ #define CHAT_PART (16 * 1024)              /* one body chunk of a long typed message */
+ #if CONFIG_MUSE_VOICE_SESSION_COMPACT_BUFFERS       /* 2 MB of PSRAM: see its Kconfig help */
+-#define MP3_BUF (128 * 1024)
++#define MP3_BUF (96 * 1024)  /* local PCM uses the extra second of decoded output */
+ #define IN_BYTES (MIC_RATE * 2 * 2)        /* 2 s of mic backlog while connecting */
+-#define OUT_BYTES (MIC_RATE * 2 * 1)       /* 1 s of decoded reply */
++#define OUT_BYTES (MIC_RATE * 2 * 2)       /* 2 s of decoded reply */
+ #else
+-#define MP3_BUF (512 * 1024)
++#define MP3_BUF (128 * 1024)  /* retain mic backlog; local speech bypasses MP3 */
+ #define IN_BYTES (MIC_RATE * 2 * 8)        /* 8 s of mic backlog while connecting */
+ #define OUT_BYTES (MIC_RATE * 2 * 2)       /* 2 s of decoded reply */
+ #endif
+@@ -376,7 +378,8 @@
+     /* TTS */
+     int tts_msg;             /* message being fetched (or shown, speaker off), or -1 */
+     bool silent;             /* speaker off: tts_msg is paced by silence, not fetched */
+-    bool spoken;             /* tts_msg's MP3 comes from the muse_tts.h provider */
++    bool spoken;             /* a provider owns this request */
++    bool local_pcm;          /* 24 kHz PCM from chibi-tts */
+     bool taken_back;         /* the reply shown was emptied with nothing in its place: the caption shows nothing */
+     uint8_t *mp3;            /* MP3_BUF */
+     size_t mp3_len;
+@@ -3445,8 +3448,11 @@
+     const muse_tts_provider_t *tts = s_tts.load();
+     const char *text = s_turn.texts ? s_turn.texts + i * TEXT_MAX : nullptr;
+     s_turn.spoken = false;
+-    if (!tts || !text || !text[0] || !tts->start(text)) {
+-        return false;
++    s_turn.local_pcm = false;
++    if (!text || !*text) return false;
++    if (!tts || !tts->start(text)) {
++        if (!local_tts::start(text)) return false;
++        s_turn.local_pcm = true;
+     }
+     s_turn.msgs[i].pcm_frames = 0;
+     s_turn.spoken = true;
+@@ -3463,7 +3469,10 @@
+ static void tts_cancel(void)
+ {
+     const muse_tts_provider_t *tts = s_tts.load();
+-    if (s_turn.spoken && tts) {
++    if (s_turn.local_pcm) {
++        local_tts::cancel();
++        s_turn.local_pcm = false;
++    } else if (s_turn.spoken && tts) {
+         tts->cancel();
+     }
+     s_turn.spoken = false;
+@@ -3647,10 +3656,58 @@
+     }
+ }
+ 
++/* Only the chat task consumes local PCM. Check the state before the
++ * read so the final write is always drained. Keep the server poll responsive.
++ * The SDK's existing s_out and played-frame counter drive the subtitles. */
++static void decode_local_pcm()
++{
++    msg_t &m = s_turn.msgs[s_turn.tts_msg];
++    if (!s_turn.down_rate) {
++        s_turn.down_rate = 24000;
++        resampler_init(&s_turn.down, 24000, MIC_RATE);
++    }
++    constexpr size_t block = 1152;
++    for (int batch = 0; batch != 6; ++batch) {
++        if (s_turn.gen != s_gen.load() ||
++            xStreamBufferSpacesAvailable(s_out) < (block + 8) * sizeof(int16_t)) return;
++        const auto st = local_tts::state();
++        const size_t samples = local_tts::read(s_pcm, block);
++        if (!samples) {
++            if (st == MUSE_TTS_RUNNING) return;
++            s_turn.spoken = false;
++            s_turn.local_pcm = false;
++            if (s_turn.pcm_out == m.pcm_start && !m.emptied) {
++                pace_shown(m, s_turn.tts_msg);
++                return;
++            }
++            m.pcm_end = s_turn.pcm_out;
++            m.pcm_frames = m.pcm_end - m.pcm_start;
++            m.tts = TTS_FINISHED;
++            s_turn.tts_msg = -1;
++            return;
++        }
++        size_t n = resample(&s_turn.down, s_pcm, samples, s_pcm16);
++        if (!n) continue;
++        if (s_turn.gen != s_gen.load()) return;
++        mark(M_AUDIO);
++        const size_t sent = xStreamBufferSend(s_out, s_pcm16, n * sizeof(int16_t), 0);
++        s_turn.pcm_out += sent / sizeof(int16_t);
++        if (sent != n * sizeof(int16_t)) {
++            ESP_LOGW(TAG, "local PCM short write");
++            local_tts::cancel();
++            return;
++        }
++    }
++}
++
+ /* Decodes buffered MP3 while the reply buffer has room. */
+ static void decode(void)
+ {
+     if (s_turn.tts_msg < 0) {
++        return;
++    }
++    if (s_turn.local_pcm) {
++        decode_local_pcm();
+         return;
+     }
+     if (s_turn.spoken) {
+@@ -5011,6 +5068,9 @@
+ #if CONFIG_MUSE_REALTIME_VOICE
+     muse_voice_call_init();   /* calls stay unavailable if it fails; notes still work */
+ #endif
++    if (s_cmds && s_events && s_in && s_out && s_turn.chunk && s_turn.mp3 &&
++        (!VOICE_NOTE || s_turn.note) && s_pcm && s_pcm16 && s_turn.texts && lines)
++        local_tts::launch();
+     /* Stack in PSRAM: TLS, Noise and the MP3 decoder (~16 KB of scratch) all run here. */
+     if (!s_cmds || !s_events || !s_in || !s_out || !s_turn.chunk || !s_turn.mp3 || (VOICE_NOTE && !s_turn.note) || !s_pcm || !s_pcm16 ||
+         !lines ||
+--- a/tests/test_muse_chat_session.py
++++ b/tests/test_muse_chat_session.py
+@@ -78,6 +78,8 @@
+ #include "muse_text.h"
+ #endif
+ #include "muse_tts.h"
++// KotoBox: fake an unavailable local fallback for upstream regressions.
++namespace local_tts { static bool start(const char *) { return false; } static void cancel() {} }
+ static void tts_cancel(void);   /* defined with the muse_tts.h hook below; a retraction calls it */
+ #define ESP_LOGI(...) ((void)0)
+ #define ESP_LOGW(...) ((void)0)
+@@ -3215,6 +3217,7 @@
+ static struct { uint8_t *chunk, *mp3, *note; char *texts; int tts_msg; } s_turn;
+ static int16_t *s_pcm, *s_pcm16;
+ /* Stream line buffers are the only NDJSON_LINE_MAX allocations here. */
++namespace local_tts { static void launch() {} }
+ static int fail_line = -1, line_allocs, lines_live, tasks, task_result = pdPASS;
+ static void *psram_alloc(size_t n) {
+     if (n != NDJSON_LINE_MAX) return malloc(n);
+--- a/components/muse/muse_voice.c
++++ b/components/muse/muse_voice.c
+@@ -1416,6 +1416,10 @@
+     char incomplete[sizeof(text)] = "";   /* DONE's reason a reply was cut short (#115) */
+     bool done = false, speaking = false, replied = false;
+     size_t played = 0;
++    /* Modified by KotoBox: count accepted PCM separately from the caption
++     * cursor. Silence only counts once another PCM write succeeds. */
++    unsigned played_frames = 0, missed_writes = 0;
++    unsigned pending_gap = 0, gap_frames = 0, max_gap_frames = 0;
+     int progress_message = -1;
+     int progress_logged = -1;
+     float progress = 0;
+@@ -1505,9 +1509,22 @@
+                 ESP_LOGI(TAG, "reply audio after %.2fs", (esp_timer_get_time() - t0) / 1e6);
+             }
+             muse_state_set_level(muse_audio_level(buf, n));
+-            muse_audio_write(buf, n);
++            esp_err_t write_result = muse_audio_write(buf, n);
+             last_audio_us = esp_timer_get_time();
+             played += n;
++            if (write_result == ESP_OK) {
++                played_frames += (unsigned)n;
++                if (pending_gap > max_gap_frames) {
++                    // Largest refill so far. Cursor excludes inserted zeros.
++                    ESP_LOGI("local_tts","gap_at=%u gap_ms=%u edge=%d",
++                             played_frames-(unsigned)n, pending_gap/(MUSE_AUDIO_RATE/1000), (int)buf[0]);
++                }
++                gap_frames += pending_gap;
++                if (pending_gap > max_gap_frames) max_gap_frames = pending_gap;
++                pending_gap = 0;
++            } else {
++                ++missed_writes;
++            }
+         } else if (done) {
+             atomic_store(&s_reply_waiting, true);
+             muse_state_set_progress(!incomplete[0] && played ? 1 : 0);
+@@ -1516,9 +1533,14 @@
+         } else if (speaking) {
+             /* Between messages: keep the speaker fed so it doesn't replay stale DMA. */
+             muse_state_set_level(0);
+-            muse_audio_write(silence, MUSE_AUDIO_CHUNK);
++            esp_err_t silence_result = muse_audio_write(silence, MUSE_AUDIO_CHUNK);
+             if (esp_timer_get_time() - last_audio_us >= REPLY_AUDIO_GAP_US) {
+                 atomic_store(&s_reply_waiting, true);
++            }
++            if (silence_result != ESP_OK) {
++                ++missed_writes;
++            } else if (played_frames) {
++                pending_gap += MUSE_AUDIO_CHUNK;
+             }
+         }
+         if (speaking) {
+@@ -1554,6 +1576,8 @@
+     muse_wakeword_set_playback(false);
+     ESP_LOGI(TAG, "muse reply: %.2fs of audio, %.2fs total", (double)played / MUSE_AUDIO_RATE,
+              (esp_timer_get_time() - t0) / 1e6);
++    ESP_LOGI("local_tts", "played_frames=%u missed_writes=%u gap_frames=%u max_gap_frames=%u",
++             played_frames, missed_writes, gap_frames, max_gap_frames);
+     if (incomplete[0]) {
+         /* A capped reply says so (#115), and the caption stays up. */
+         ESP_LOGW(TAG, "muse: %s", incomplete);
+--- a/components/muse/muse_ui.c
++++ b/components/muse/muse_ui.c
+@@ -16,6 +16,7 @@
+ 
+ #include "muse_theme_lvgl.h"
+ #include "muse_ui.h"
++#include <time.h>
+ #include "muse_home.h"
+ #include "muse_swipe.h"
+ #include "muse_mic_ring.h"
+@@ -877,6 +878,13 @@
+ #define DIRTY_MERGE_PX 2048     /* pixels that cost about one walk of the widget tree */
+ 
+ static lv_image_dsc_t s_muse_src;
++/* StopWatch idle face shares the decoder and strips with the regular avatar. */
++static lv_image_dsc_t s_koto_src;
++static lv_obj_t *s_koto;
++extern void sakura_draw(uint16_t *,int,int,int,int,int);
++extern void sakura_dark(void);
++extern void sakura_hit(int,int,bool,int64_t);
++extern int sakura_update(bool,int64_t,time_t);
+ static lv_draw_buf_t *s_strips[STRIPS];
+ static bool s_strip_busy[STRIPS];
+ #if CONFIG_MUSE_PIXEL_AVATAR
+@@ -923,6 +931,7 @@
+ static lv_result_t muse_dec_info(lv_image_decoder_t *dec, lv_image_decoder_dsc_t *dsc, lv_image_header_t *header)
+ {
+     (void)dec;
++    if (dsc->src == &s_koto_src) { *header=s_koto_src.header; return LV_RESULT_OK; }
+     if (dsc->src != &s_muse_src) {
+         return LV_RESULT_INVALID;
+     }
+@@ -1150,7 +1159,11 @@
+     }
+     if (!personal)
+ #endif
+-        muse_pixel_scale((uint16_t *)buf->data, buf->header.stride / sizeof(uint16_t), full->x1, full->x2, y1, y2);
++    {
++        if (dsc->src == &s_koto_src)
++            sakura_draw((uint16_t *)buf->data,buf->header.stride/2,full->x1,full->x2,y1,y2);
++        else muse_pixel_scale((uint16_t *)buf->data, buf->header.stride / sizeof(uint16_t), full->x1, full->x2, y1, y2);
++    }
+     area->x1 = full->x1;
+     area->x2 = full->x2;
+     area->y1 = y1;
+@@ -1188,7 +1201,7 @@
+     muse_pixel_set_size(s_canvas_px);
+ 
+     for (int i = 0; i < STRIPS; i++) {
+-        s_strips[i] = lv_draw_buf_create(s_canvas_px, STRIP_ROWS, STRIP_FORMAT, LV_STRIDE_AUTO);
++        s_strips[i] = lv_draw_buf_create(LV_MAX(466,s_canvas_px), STRIP_ROWS, STRIP_FORMAT, LV_STRIDE_AUTO);
+         assert(s_strips[i]);
+     }
+     lv_image_decoder_t *dec = lv_image_decoder_create();
+@@ -1469,6 +1482,37 @@
+     }
+ }
+ #endif
++
++static void on_koto_tap(lv_event_t *e) {
++    bool held = lv_event_get_code(e)==LV_EVENT_LONG_PRESSED;
++    if (s_dark || muse_state_mode(NULL)!=MUSE_MODE_IDLE || muse_voice_in_call()) return;
++    lv_indev_t *in=lv_indev_active();
++    if(!in) return;
++    lv_point_t point;
++    lv_indev_get_point(in,&point);
++    if (s_tv && lv_obj_get_scroll_x(s_tv)!=lv_obj_get_x(s_face)) return;
++    if (lv_event_get_target(e)==s_canvas && s_volume_swipe.claimed) return;
++    sakura_hit(point.x,point.y,held,esp_timer_get_time()/1000);
++    muse_state_poke();
++    if(held)lv_indev_wait_release(in);
++}
++static void koto_refresh(bool idle) {
++    if(!s_koto)return;
++    int state=sakura_update(idle,esp_timer_get_time()/1000,time(NULL));
++    bool hidden=lv_obj_has_flag(s_koto,LV_OBJ_FLAG_HIDDEN);
++    if (!state) {
++        if(!hidden){ lv_obj_add_flag(s_koto,LV_OBJ_FLAG_HIDDEN);s_cells_valid=false;lv_obj_invalidate(s_canvas); }
++        return;
++    }
++    if(hidden)lv_obj_remove_flag(s_koto,LV_OBJ_FLAG_HIDDEN);
++    if(state==2 || hidden) lv_obj_invalidate(s_koto);
++    else if(state==3) {
++        lv_area_t dirty;
++        lv_obj_get_coords(s_koto,&dirty);
++        dirty.y1+=338;
++        lv_obj_invalidate_area(s_koto,&dirty);
++    }
++}
+ 
+ static void on_canvas_clicked(lv_event_t *e)
+ {
+@@ -5102,6 +5146,7 @@
+     passcode_rules_tick();
+     update_card_wake();
+     if (update_sleep()) {
++        sakura_dark();
+         ask_hidden();   /* dark: the update card isn't on show, and its presses don't count */
+         return;
+     }
+@@ -5141,17 +5186,23 @@
+     muse_subs_tick();   /* a Live call's subtitles without video */
+ #endif
+     if (muse_menu_tick(now)) {
++        koto_refresh(false);
+         image_hide_locked();
+         return;   /* the menu covers the face */
+     }
+     if (s_image_dsc.data && !image_held_off()) {
++        koto_refresh(false);
+         return;   /* the image covers the face */
+     }
+     if (s_tv && lv_obj_get_scroll_x(s_tv) != lv_obj_get_x(s_face)) {
++        koto_refresh(false);
+         /* Off screen, or sliding to or from settings: hold still so the
+          * slide gets the whole frame time. */
+         return;
+     }
++
++    koto_refresh(mode==MUSE_MODE_IDLE && !muse_voice_in_call() && !muse_state_asleep());
++    if(s_koto && !lv_obj_has_flag(s_koto,LV_OBJ_FLAG_HIDDEN))return;
+ 
+     /* Fast attack, slow release keeps the mouth and meter lively but readable. */
+     float level = muse_state_level();
+@@ -5435,6 +5486,21 @@
+     muse_theme_lvgl_init();
+     muse_pixel_set_background(muse_theme_background());
+     build_screen();
++    if(s_face && s_canvas && s_w==466 && s_h==466) {
++        s_koto_src=s_muse_src;
++        s_koto_src.header.w=466;
++        s_koto_src.header.h=466;
++        s_koto_src.header.stride=466*2;
++        s_koto_src.data=(const uint8_t *)&s_koto_src;
++        s_koto=lv_image_create(s_face);
++        lv_image_set_src(s_koto,&s_koto_src);
++        lv_obj_center(s_koto);
++        lv_obj_add_flag(s_koto, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
++        lv_obj_add_event_cb(s_canvas,on_koto_tap,LV_EVENT_LONG_PRESSED,NULL);
++        lv_obj_add_event_cb(s_canvas,on_koto_tap,LV_EVENT_SHORT_CLICKED,NULL);
++        lv_obj_add_event_cb(s_koto,on_koto_tap,LV_EVENT_SHORT_CLICKED,NULL);
++        lv_obj_add_event_cb(s_koto,on_koto_tap,LV_EVENT_LONG_PRESSED,NULL);
++    }
+     if (s_home && s_status) {   /* the Status page is the home's */
+         muse_status_build(s_status);
+     }
+--- a/components/muse/boards/board_m5stack_stopwatch.c
++++ b/components/muse/boards/board_m5stack_stopwatch.c
+@@ -263,6 +263,10 @@
+ 
+ static i2c_master_bus_handle_t s_i2c;
+ static i2c_master_dev_handle_t s_pmic, s_ioe, s_tp;
++#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH && !CONFIG_CAPABILITIES_REGISTRY
++#define SAKURA_IMU
++static i2c_master_dev_handle_t s_accel_dev;
++#endif
+ static SemaphoreHandle_t s_ioe_lock;
+ static esp_lcd_panel_io_handle_t s_io;
+ static esp_lcd_panel_handle_t s_panel;
+@@ -456,6 +460,9 @@
+  * task at the talk threshold) never waits on it. pct is
+  * ignored: the motor runs at full drive or not at all. */
+ static TimerHandle_t s_buzz_timer;
++#ifdef SAKURA_IMU
++static void shake_mute(int ms);
++#endif
+ 
+ /* On the timer task, which must not block: a busy expander lock or a failed
+  * transfer isn't waited out or retried here; the timer fires again shortly
+@@ -474,6 +481,9 @@
+         xSemaphoreGive(s_ioe_lock);
+     }
+     if (err != ESP_OK) {
++#ifdef SAKURA_IMU
++        shake_mute(MOTOR_RETRY_US / 1000);
++#endif
+         xTimerChangePeriod(t, pdMS_TO_TICKS(MOTOR_RETRY_US / 1000), 0);
+     }
+ }
+@@ -503,6 +513,9 @@
+     if (ms > 500) {
+         ms = 500;   /* a buzz, never a stuck motor */
+     }
++#ifdef SAKURA_IMU
++    shake_mute(ms);
++#endif
+     if (ioe_set(IOE_MOTOR, true) == ESP_OK &&
+         xTimerChangePeriod(s_buzz_timer, pdMS_TO_TICKS(ms) ? pdMS_TO_TICKS(ms) : 1, pdMS_TO_TICKS(20)) != pdPASS) {
+         /* No timer to turn it off: off now, trying until the write lands. */
+@@ -586,7 +599,7 @@
+ 
+ /*
+  * The BMI270 is on the always-on 3V3_L1 rail and M5's factory firmware turns
+- * its accelerometer on. Muse doesn't use it, so after a reflash it could
++ * its accelerometer on. After a reflash the sensor could otherwise
+  * keep running; a soft reset puts it back in its power-on state (sensors
+  * suspended, advanced power save on). Absent, nothing happens.
+  */
+@@ -600,6 +613,12 @@
+     if (reg_read(imu, IMU_REG_CHIP_ID, &id, 1) == ESP_OK && id == IMU_CHIP_ID) {
+         esp_err_t err = reg_write(imu, IMU_REG_CMD, (uint8_t[]){ IMU_SOFT_RESET }, 1);
+         ESP_LOGI(TAG, "BMI270: %s", err == ESP_OK ? "soft reset, sensors suspended" : "soft reset failed");
++#ifdef SAKURA_IMU
++        if (err == ESP_OK) {
++            s_accel_dev = imu;   /* retain the ID-checked handle, still suspended */
++            return;
++        }
++#endif
+     }
+     i2c_master_bus_rm_device(imu);
+ }
+@@ -959,6 +978,335 @@
+ static muse_board_t s_board;
+ static muse_button_hint_t s_hints[3];   /* talk, speaker, power, as mounted */
+ static bool s_hints_saved;
++
++/* Modified by KotoBox. The display never waits for I2C. The existing key
++ * poller owns the sensor, including setup, shutdown and all retry timing.
++ * Do not take over a BMI270 already owned by the capability registry. */
++#ifdef SAKURA_IMU
++/* The following 328 bytes are the unmodified configuration image from
++ * https://github.com/boschsensortec/BMI270_SensorAPI/blob/v2.113.0/bmi270_maximum_fifo.c
++ * (bmi270_maximum_fifo_config_file). We use only the raw accelerometer. */
++/**
++* Copyright (c) 2023 Bosch Sensortec GmbH. All rights reserved.
++*
++* BSD-3-Clause
++*
++* Redistribution and use in source and binary forms, with or without
++* modification, are permitted provided that the following conditions are met:
++*
++* 1. Redistributions of source code must retain the above copyright
++*    notice, this list of conditions and the following disclaimer.
++*
++* 2. Redistributions in binary form must reproduce the above copyright
++*    notice, this list of conditions and the following disclaimer in the
++*    documentation and/or other materials provided with the distribution.
++*
++* 3. Neither the name of the copyright holder nor the names of its
++*    contributors may be used to endorse or promote products derived from
++*    this software without specific prior written permission.
++*
++* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++* "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++* LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++* FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++* COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++* INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++* (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++* SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++* HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
++* STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING
++* IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++* POSSIBILITY OF SUCH DAMAGE.
++*
++*/
++static const uint8_t accel_config[] = {
++    0xc8, 0x2e, 0x00, 0x2e, 0x80, 0x2e, 0x1a, 0x00, 0xc8, 0x2e, 0x00, 0x2e, 0xc8, 0x2e, 0x00, 0x2e,
++    0xc8, 0x2e, 0x00, 0x2e, 0xc8, 0x2e, 0x00, 0x2e, 0xc8, 0x2e, 0x00, 0x2e, 0xc8, 0x2e, 0x00, 0x2e,
++    0x90, 0x32, 0x21, 0x2e, 0x59, 0xf5, 0x10, 0x30, 0x21, 0x2e, 0x6a, 0xf5, 0x1a, 0x24, 0x22, 0x00,
++    0x80, 0x2e, 0x3b, 0x00, 0xc8, 0x2e, 0x44, 0x47, 0x22, 0x00, 0x37, 0x00, 0xa4, 0x00, 0xff, 0x0f,
++    0xd1, 0x00, 0x07, 0xad, 0x80, 0x2e, 0x00, 0xc1, 0x80, 0x2e, 0x00, 0xc1, 0x80, 0x2e, 0x00, 0xc1,
++    0x80, 0x2e, 0x00, 0xc1, 0x80, 0x2e, 0x00, 0xc1, 0x80, 0x2e, 0x00, 0xc1, 0x80, 0x2e, 0x00, 0xc1,
++    0x80, 0x2e, 0x00, 0xc1, 0x80, 0x2e, 0x00, 0xc1, 0x80, 0x2e, 0x00, 0xc1, 0x80, 0x2e, 0x00, 0xc1,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x24, 0xfc, 0xf5, 0x80, 0x30, 0x40, 0x42, 0x50, 0x50,
++    0x00, 0x30, 0x12, 0x24, 0xeb, 0x00, 0x03, 0x30, 0x00, 0x2e, 0xc1, 0x86, 0x5a, 0x0e, 0xfb, 0x2f,
++    0x21, 0x2e, 0xfc, 0xf5, 0x13, 0x24, 0x63, 0xf5, 0xe0, 0x3c, 0x48, 0x00, 0x22, 0x30, 0xf7, 0x80,
++    0xc2, 0x42, 0xe1, 0x7f, 0x3a, 0x25, 0xfc, 0x86, 0xf0, 0x7f, 0x41, 0x33, 0x98, 0x2e, 0xc2, 0xc4,
++    0xd6, 0x6f, 0xf1, 0x30, 0xf1, 0x08, 0xc4, 0x6f, 0x11, 0x24, 0xff, 0x03, 0x12, 0x24, 0x00, 0xfc,
++    0x61, 0x09, 0xa2, 0x08, 0x36, 0xbe, 0x2a, 0xb9, 0x13, 0x24, 0x38, 0x00, 0x64, 0xbb, 0xd1, 0xbe,
++    0x94, 0x0a, 0x71, 0x08, 0xd5, 0x42, 0x21, 0xbd, 0x91, 0xbc, 0xd2, 0x42, 0xc1, 0x42, 0x00, 0xb2,
++    0xfe, 0x82, 0x05, 0x2f, 0x50, 0x30, 0x21, 0x2e, 0x21, 0xf2, 0x00, 0x2e, 0x00, 0x2e, 0xd0, 0x2e,
++    0xf0, 0x6f, 0x02, 0x30, 0x02, 0x42, 0x20, 0x26, 0xe0, 0x6f, 0x02, 0x31, 0x03, 0x40, 0x9a, 0x0a,
++    0x02, 0x42, 0xf0, 0x37, 0x05, 0x2e, 0x5e, 0xf7, 0x10, 0x08, 0x12, 0x24, 0x1e, 0xf2, 0x80, 0x42,
++    0x83, 0x84, 0xf1, 0x7f, 0x0a, 0x25, 0x13, 0x30, 0x83, 0x42, 0x3b, 0x82, 0xf0, 0x6f, 0x00, 0x2e,
++    0x00, 0x2e, 0xd0, 0x2e, 0x12, 0x40, 0x52, 0x42, 0x00, 0x2e, 0x12, 0x40, 0x52, 0x42, 0x3e, 0x84,
++    0x00, 0x40, 0x40, 0x42, 0x7e, 0x82, 0xe1, 0x7f, 0xf2, 0x7f, 0x98, 0x2e, 0x6a, 0xd6, 0x21, 0x30,
++    0x23, 0x2e, 0x61, 0xf5, 0xeb, 0x2c, 0xe1, 0x6f,
++};
++_Static_assert(sizeof(accel_config) == 328, "BMI270 initialization image");
++
++static portMUX_TYPE s_accel_lock = portMUX_INITIALIZER_UNLOCKED;
++static int64_t s_accel_until, s_accel_at;
++static int16_t s_accel_raw[3];
++
++/* KotoBox r6. Two independent requests share the 50 Hz accelerometer.
++ * Only the key poller feeds fresh sensor samples. The display consumes a
++ * latched gesture once. All state below is protected by s_accel_lock. */
++static int64_t s_shake_until, s_shake_muted;
++static struct {
++    int64_t last, edge;
++    int gravity[3], direction[3];
++    int peak, warm, swings;
++    bool candidate, pending;
++} s_shake;
++
++static void shake_reset(void)
++{
++    memset(&s_shake, 0, sizeof(s_shake));
++}
++
++static void shake_mute(int ms)
++{
++    /* Keep the motor's run-down out of the next gesture too. */
++    int64_t until = esp_timer_get_time() + (int64_t)ms * 1000 + 220000;
++    taskENTER_CRITICAL(&s_accel_lock);
++    if (until > s_shake_muted) s_shake_muted = until;
++    shake_reset();
++    taskEXIT_CRITICAL(&s_accel_lock);
++}
++
++static void shake_sample(int64_t now, const int16_t raw[3])
++{
++    if (now < s_shake_muted || s_shake.pending) return;
++    if (!s_shake.last || now - s_shake.last > 110000) {
++        shake_reset();
++        for (int i = 0; i < 3; ++i) s_shake.gravity[i] = raw[i];
++    }
++    s_shake.last = now;
++    /* Remove gravity with a low-pass estimate. Downscale to 256 counts/g
++     * before squaring. Even opposite full-scale samples fit in int32_t. */
++    int v[3], energy = 0, peak = 0;
++    for (int i = 0; i < 3; ++i) {
++        int delta = raw[i] - s_shake.gravity[i];
++        s_shake.gravity[i] += delta / 8;
++        v[i] = delta / 16;
++        energy += v[i] * v[i];
++        if (abs(v[i]) > peak) peak = abs(v[i]);
++    }
++    if (s_shake.warm < 5) {
++        ++s_shake.warm;
++        return;
++    }
++
++    /* Two back-and-forth strokes: four alternating half-cycles on the
++     * initial vector. Require two successive samples in each direction
++     * and reject single shocks, very fast rattles and slow reorientation. */
++    if (s_shake.swings && now - s_shake.edge > 295000) {
++        s_shake.swings = 0;
++        s_shake.candidate = false;
++    }
++    if (!s_shake.candidate && !s_shake.swings) {
++        if (energy < 88 * 88) return;    /* 0.34 g */
++        for (int i = 0; i < 3; ++i) s_shake.direction[i] = v[i];
++        s_shake.peak = peak;
++    }
++    int dot = 0;
++    for (int i = 0; i < 3; ++i) dot += s_shake.direction[i] * v[i];
++    if (s_shake.swings & 1) dot = -dot;
++    int limit = s_shake.candidate ? 54 : 88;   /* 0.21 g to sustain */
++    if (energy < limit * limit || dot < limit * s_shake.peak) {
++        s_shake.candidate = false;
++        return;
++    }
++    if (!s_shake.candidate) {
++        s_shake.candidate = true;
++        return;
++    }
++    s_shake.candidate = false;
++    if (s_shake.swings && now - s_shake.edge < 70000) {
++        s_shake.swings = 0;
++        return;
++    }
++    s_shake.edge = now;
++    if (++s_shake.swings == 4) {
++        shake_reset();
++        s_shake.pending = true;
++        s_shake_muted = now + 1500000;
++    }
++}
++
++static bool accel_write(const uint8_t *p, size_t len)
++{
++    return i2c_master_transmit(s_accel_dev, p, len, 5) == ESP_OK;
++}
++
++static bool accel_read(uint8_t reg, uint8_t *p, size_t len)
++{
++    return i2c_master_transmit_receive(s_accel_dev, &reg, 1, p, len, 5) == ESP_OK;
++}
++
++/* poll_buttons() is serialized by muse_input's poll lock, normally every
++ * 10 ms. No delays, no looping over the whole image, no power-up on boot.
++ * Register addresses and init sequence follow Bosch BMI2 SensorAPI v2.113.0.
++ * Software reset restores both suspend and advanced power saving. */
++static void accel_tick(void)
++{
++    static enum { ACCEL_OFF, ACCEL_BEGIN_UPLOAD, ACCEL_UPLOAD, ACCEL_CHECK_LOAD, ACCEL_SAMPLE, ACCEL_RESET } phase;
++    static size_t offset;
++    static int64_t due, timeout;
++    if (!s_accel_dev) return;
++    int64_t now = esp_timer_get_time();
++    taskENTER_CRITICAL(&s_accel_lock);
++    bool wanted = now < s_accel_until || now < s_shake_until;
++    if (now >= s_accel_until) s_accel_at = 0;
++    if (s_shake_until && now >= s_shake_until) {
++        s_shake_until = 0;
++        shake_reset();
++    }
++    taskEXIT_CRITICAL(&s_accel_lock);
++    if (!wanted) {
++        if (phase == ACCEL_OFF) return;
++        if (phase != ACCEL_RESET) {
++            phase = ACCEL_RESET;
++            due = now;
++        }
++    }
++    if (now < due) return;
++
++    uint8_t status;
++    switch (phase) {
++    case ACCEL_OFF:
++        /* PWR_CONF: disable advanced power save. Wait at least 450 us. */
++        if (!accel_write((uint8_t[]){0x7c, 0}, 2)) break;
++        phase = ACCEL_BEGIN_UPLOAD;
++        due = esp_timer_get_time() + 1000;
++        return;
++    case ACCEL_BEGIN_UPLOAD:
++        if (!accel_write((uint8_t[]){0x59, 0}, 2)) break;  /* INIT_CTRL */
++        offset = 0;
++        phase = ACCEL_UPLOAD;
++        return;
++    case ACCEL_UPLOAD: {
++        /* INIT_ADDR = word offset split 4+8. At 400 kHz a full chunk
++         * occupies the shared bus for about 1.5 ms. */
++        uint8_t buf[65] = {0x5e};   /* INIT_DATA */
++        size_t n = sizeof(accel_config) - offset;
++        if (n > sizeof(buf) - 1) n = sizeof(buf) - 1;
++        memcpy(buf + 1, accel_config + offset, n);
++        if (!accel_write((uint8_t[]){0x5b, (offset >> 1) & 15, offset >> 5}, 3) ||
++            !accel_write(buf, n + 1)) break;
++        offset += n;
++        if (offset == sizeof(accel_config)) {
++            if (!accel_write((uint8_t[]){0x59, 1}, 2)) break;
++            phase = ACCEL_CHECK_LOAD;
++            due = esp_timer_get_time() + 20000;
++        }
++        return;
++    }
++    case ACCEL_CHECK_LOAD:
++        /* INTERNAL_STATUS, ACC_CONF (normal filter, 50 Hz), ACC_RANGE
++         * (+/-8 g), PWR_CTRL (accelerometer alone). */
++        if (!accel_read(0x21, &status, 1) || (status & 15) != 1 ||
++            !accel_write((uint8_t[]){0x40, 0xa7, 2}, 3) ||
++            !accel_write((uint8_t[]){0x7d, 4}, 2)) break;
++        phase = ACCEL_SAMPLE;
++        due = esp_timer_get_time() + 20000;
++        timeout = due + 200000;
++        return;
++    case ACCEL_SAMPLE: {
++        /* STATUS through ACC_Z_MSB. Ignore samples before DRDY_ACC. */
++        uint8_t data[15];
++        if (!accel_read(0x03, data, sizeof(data))) break;
++        if (!(data[0] & 0x80)) {
++            if (now >= timeout) break;
++            due = now + 5000;
++            return;
++        }
++        int16_t raw[3];
++        for (int i = 0; i < 3; ++i) {
++            raw[i] = (int16_t)(data[9 + 2*i] | data[10 + 2*i] << 8);
++        }
++        taskENTER_CRITICAL(&s_accel_lock);
++        if (now < s_accel_until) {
++            memcpy(s_accel_raw, raw, sizeof(raw));
++            s_accel_at = now;
++        }
++        if (now < s_shake_until) shake_sample(now, raw);
++        taskEXIT_CRITICAL(&s_accel_lock);
++        due = now + 25000;
++        timeout = now + 200000;
++        return;
++    }
++    case ACCEL_RESET:
++        if (accel_write((uint8_t[]){IMU_REG_CMD, IMU_SOFT_RESET}, 2)) {
++            phase = ACCEL_OFF;
++            due = esp_timer_get_time() + 3000;
++        } else {
++            due = now + 250000;   /* retry a missed stop even if hidden */
++        }
++        return;
++    }
++
++    /* A failed transfer or a stalled chip: discard the partial state. */
++    taskENTER_CRITICAL(&s_accel_lock);
++    s_accel_at = 0;
++    shake_reset();
++    taskEXIT_CRITICAL(&s_accel_lock);
++    phase = ACCEL_RESET;
++    due = esp_timer_get_time() + 2000;
++}
++#endif
++
++bool sakura_shake(bool active);
++bool sakura_shake(bool active)
++{
++#ifdef SAKURA_IMU
++    if (!s_accel_dev) return false;
++    int64_t now = esp_timer_get_time();
++    taskENTER_CRITICAL(&s_accel_lock);
++    if (!active || now >= s_shake_until) shake_reset();
++    s_shake_until = active ? now + 150000 : 0;
++    bool hit = s_shake.pending;
++    s_shake.pending = false;
++    taskEXIT_CRITICAL(&s_accel_lock);
++    return hit;
++#else
++    (void)active;
++    return false;
++#endif
++}
++
++bool sakura_accel(bool active, int *x, int *y, int *z);
++bool sakura_accel(bool active, int *x, int *y, int *z)
++{
++#ifdef SAKURA_IMU
++    if (!s_accel_dev) return false;
++    int64_t now = esp_timer_get_time();
++    taskENTER_CRITICAL(&s_accel_lock);
++    /* A 40 ms display tick renews the request. If ticks stop completely,
++     * the input task still suspends the BMI270. */
++    if (!active || now >= s_accel_until) s_accel_at = 0;
++    s_accel_until = active ? now + 150000 : 0;
++    bool fresh = s_accel_at && now - s_accel_at < 120000;
++    int sx = s_accel_raw[1], sy = -s_accel_raw[0], sz = s_accel_raw[2];
++    taskEXIT_CRITICAL(&s_accel_lock);
++    if (!fresh) return false;
++    /* Same screen axes and rotation as IMU_AXIS/IMU_SIGN and
++     * imu_follow_turn(). At +/-8 g, 4096 counts = 1000 mg. */
++    int a = sx, b = sy;
++    switch (s_geom) {
++    case 1: a = -sy; b = sx; break;
++    case 2: a = -sx; b = -sy; break;
++    case 3: a = sy; b = -sx; break;
++    }
++    *x = a * 1000 / 4096;
++    *y = b * 1000 / 4096;
++    *z = sz * 1000 / 4096;
++    return true;
++#else
++    (void)active; (void)x; (void)y; (void)z;
++    return false;
++#endif
++}
+ 
+ /* Reads in a row that fail before a press the panel can no longer read ends, as lost (it clicks nothing). */
+ #define TP_LOST_READS 3
+@@ -1236,6 +1584,12 @@
+ /* Plain SLPIN/SLPOUT over the QSPI command path, as on the Waveshare 1.75C. */
+ static void panel_sleep(bool sleep)
+ {
++#ifdef SAKURA_IMU
++    if (sleep) {
++        sakura_accel(false, NULL, NULL, NULL);
++        sakura_shake(false);
++    }
++#endif
+     muse_lcd_bands_run(send_sleep, &sleep);
+     vTaskDelay(pdMS_TO_TICKS(120));   /* settle before the next command */
+ }
+@@ -1561,11 +1915,132 @@
+     return ev;
+ }
+ 
++#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH
++// KotoBox r6. The SDK serializes poll_buttons() calls. Also serialize the
++// debounced GPIO samples against LVGL's page changes, never I2C or wakeup.
++#include "muse_input.h"
++enum { TIMER_EVENTS = 32 };
++typedef struct {
++    bool candidate, owned, swallow, hold;
++    uint8_t up_samples;
++    int64_t first_ms;
++} TimerButton;
++static portMUX_TYPE s_timer_lock = portMUX_INITIALIZER_UNLOCKED;
++static struct {
++    TimerButton keys[2];  // talk, speaker
++    bool active;
++    unsigned head, count;
++    uint8_t kind[TIMER_EVENTS];
++    int64_t ms[TIMER_EVENTS];
++} s_timer_input;
++
++void sakura_timer_capture(bool active)
++{
++    taskENTER_CRITICAL(&s_timer_lock);
++    if (s_timer_input.active != active) {
++        s_timer_input.active = active;
++        s_timer_input.head = s_timer_input.count = 0;
++        for (int i = 0; i < 2; ++i) {
++            TimerButton *key = &s_timer_input.keys[i];
++            const muse_gpio_button_t *b = i ? &s_speaker : &s_talk;
++            // A press already passed to Muse still owes it a release. Any
++            // captured or unsettled press stays muted across a page change,
++            // including one that began between the last poll and this frame.
++            if (key->owned || (!b->pressed &&
++                (b->stable || gpio_get_level(b->gpio) == b->active_high))) {
++                key->swallow = true;
++                key->up_samples = 0;
++            }
++            key->candidate = key->owned = key->hold = false;
++        }
++    }
++    taskEXIT_CRITICAL(&s_timer_lock);
++}
++
++bool sakura_next_button(int *kind, int64_t *ms)
++{
++    if (!kind || !ms) return false;
++    taskENTER_CRITICAL(&s_timer_lock);
++    bool ready = s_timer_input.count != 0;
++    if (ready) {
++        unsigned i = s_timer_input.head;
++        *kind = s_timer_input.kind[i];
++        *ms = s_timer_input.ms[i];
++        s_timer_input.head = (i + 1) % TIMER_EVENTS;
++        --s_timer_input.count;
++    }
++    taskEXIT_CRITICAL(&s_timer_lock);
++    return ready;
++}
++
++static bool timer_post(unsigned kind, int64_t ms)
++{
++    // Even when LVGL stalls and the FIFO fills, never pass a key to PTT.
++    if (s_timer_input.count == TIMER_EVENTS) return false;
++    unsigned i = (s_timer_input.head + s_timer_input.count++) % TIMER_EVENTS;
++    s_timer_input.kind[i] = kind;
++    s_timer_input.ms[i] = ms;
++    return true;
++}
++
++static unsigned timer_key(int index, unsigned events, int64_t now, bool *wake)
++{
++    TimerButton *key = &s_timer_input.keys[index];
++    const muse_gpio_button_t *b = index ? &s_speaker : &s_talk;
++    unsigned press = index ? MUSE_BTN_SPEAKER_PRESS : MUSE_BTN_TALK_PRESS;
++    unsigned release = index ? MUSE_BTN_SPEAKER_RELEASE : MUSE_BTN_TALK_RELEASE;
++    if (key->swallow) {
++        // After a confirmed down, the SDK has already debounced the up edge.
++        // For a tentative down it may produce no up edge, so require quiet.
++        if (b->pressed || b->stable) key->up_samples = 0;
++        else if ((events & release) || ++key->up_samples >= 3) key->swallow = false;
++        return 0;
++    }
++    if (!s_timer_input.active) return events;
++    if (!b->pressed) {
++        // Keep the first sample's time only if the SDK accepts the press.
++        key->candidate = b->stable != 0;
++        if (b->stable == 1) key->first_ms = now;
++    }
++    if (events & press) {
++        unsigned kind = index == YELLOW_TALKS ? 1 : 2;
++        if (!key->candidate) key->first_ms = now;  // asleep: one sample
++        key->candidate = false;
++        key->owned = true;
++        key->hold = timer_post(kind, key->first_ms) && kind == 2;
++        *wake = true;
++    }
++    if (!key->owned) return events;
++    if (events & release) {
++        key->owned = key->hold = false;
++    } else if (key->hold && b->pressed && !b->stable && now - key->first_ms >= 1000) {
++        key->hold = false;
++        timer_post(3, now);
++        *wake = true;
++    }
++    return 0;
++}
++#endif
++
+ static unsigned poll_buttons(void)
+ {
++#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH
++    bool wake = false;
++    taskENTER_CRITICAL(&s_timer_lock);
++    int64_t ms = esp_timer_get_time() / 1000;
++#endif
+     /* Each key's press counts from its own key's evidence. */
+     unsigned talk = muse_input_press_seen_for(muse_gpio_button_poll(&s_talk));
+     unsigned speaker = muse_input_press_seen_for(muse_gpio_button_poll(&s_speaker) << 13);
++#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH
++    talk = timer_key(0, talk, ms, &wake);
++    speaker = timer_key(1, speaker, ms, &wake);
++    taskEXIT_CRITICAL(&s_timer_lock);
++    if (wake) muse_input_wake("stopwatch");  // also pokes if already awake
++#endif
++#ifdef SAKURA_IMU
++    accel_tick();
++#endif
+     return talk | speaker | poll_power_button();
+ }
+ 
+--- a/main/muse_glue.c
++++ b/main/muse_glue.c
+@@ -37,6 +37,18 @@
+ #include "esp_log.h"
+ #include "esp_system.h"
+ #include "esp_netif.h"
++#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH
++#include "esp_app_desc.h"
++#include "esp_heap_caps.h"
++#include "esp_random.h"
++#include "esp_rom_crc.h"
++#include "muse_console.h"
++#endif
++#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH && !CONFIG_HOMEHUB_DEVICE_KEY_AUTH
++#include <time.h>
++#include "esp_netif_sntp.h"
++#include "esp_sntp.h"
++#endif
+ #include "esp_timer.h"
+ #include "esp_wifi.h"
+ #include "freertos/FreeRTOS.h"
+@@ -714,6 +726,31 @@
+ #define KEEPER_STACK_BYTES 6144
+ #endif
+ 
++#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH && !CONFIG_HOMEHUB_DEVICE_KEY_AUTH
++// KotoBox: fill a missing wall clock for the standby display after Wi-Fi joins.
++// The keeper is the sole caller. Do not change an existing clock or its zone.
++static void standby_clock_fallback(void) {
++    static bool done;
++    static int64_t retry_us;
++    if (done || esp_timer_get_time() < retry_us) return;
++    const time_t now = time(NULL);
++    if ((now >= 1735689600LL && now < 4102444800LL) || esp_sntp_enabled()) {  // 2025-2099 UTC
++        done = true;
++        return;
++    }
++    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_HOMEHUB_SNTP_SERVER);
++    cfg.wait_for_sync = false;
++    esp_err_t err = esp_netif_sntp_init(&cfg);
++    if (err == ESP_OK) {
++        done = true;  // lwIP handles DNS and network retries asynchronously.
++        ESP_LOGI(TAG, "standby clock SNTP started");
++    } else {
++        retry_us = esp_timer_get_time() + 60000000LL;
++        ESP_LOGW(TAG, "standby clock SNTP init failed: %s", esp_err_to_name(err));
++    }
++}
++#endif
++
+ static void keeper_task(void *arg) {
+     (void)arg;
+     xEventGroupWaitBits(s_ready, BIT_LINK | BIT_MUSE, pdFALSE, pdTRUE, portMAX_DELAY);
+@@ -820,6 +857,9 @@
+             wifi_mgr_disconnect();
+             next_try = 0;
+         } else if (wifi_mgr_is_connected()) {
++#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH && !CONFIG_HOMEHUB_DEVICE_KEY_AUTH
++            standby_clock_fallback();
++#endif
+             joined_gen = s_creds_gen;
+             backoff = RETRY_MIN_US;
+             away_backoff = AWAY_MIN_US;
+@@ -1074,10 +1114,147 @@
+     xEventGroupSetBits(s_ready, BIT_STORAGE);
+ }
+ 
++#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH
++// KotoBox USB badges. Only the wired task handles commands. The LVGL task
++// reads under the display lock and never hands the pixel pointer to DMA.
++#define BADGE_FW "1.0.0+gc1e974ef.robot10"
++enum { BADGE_LEN = 256 * 2 + 240 * 240, BADGE_BLOCKS = 128,
++       BADGE_STEP = BADGE_LEN / BADGE_BLOCKS };
++_Static_assert(BADGE_STEP * BADGE_BLOCKS == BADGE_LEN && 16 + 2 * BADGE_STEP < 1024,
++               "One line must fit muse_input.c SERIAL_LINE and SERIAL_RX");
++static uint8_t *badge_slots[3];
++static unsigned badge_mask;
++static uint32_t badge_revision;
++static struct {
++    uint8_t *data;
++    uint32_t session, crc;
++    unsigned index, blocks;
++    int64_t expires;
++} badge_rx;
++
++// Slots retain the same allocation after first publication until reset.
++// Re-query each draw: clear hides a slot and replacements change its pixels.
++const uint8_t *sakura_badge(int slot) {
++    if (slot < 1 || slot > 3 || !(badge_mask & (1u << (slot - 1)))) return NULL;
++    return badge_slots[slot - 1];
++}
++
++uint32_t sakura_badge_version(void) {
++    return __atomic_load_n(&badge_revision, __ATOMIC_ACQUIRE);
++}
++
++static void badge_drop(void) {
++    if (badge_rx.data) {
++        memset(badge_rx.data, 0, BADGE_LEN);
++        heap_caps_free(badge_rx.data);
++    }
++    memset(&badge_rx, 0, sizeof(badge_rx));
++}
++
++static bool badge_hex(const char *p, unsigned n, uint32_t *out) {
++    uint32_t value = 0;
++    for (unsigned i = 0; i < n; ++i) {
++        unsigned c = (unsigned char)p[i];
++        if (c >= '0' && c <= '9') c -= '0';
++        else if (c >= 'A' && c <= 'F') c -= 'A' - 10;
++        else return false;
++        value = value * 16 + c;
++    }
++    *out = value;
++    return true;
++}
++
++static const char *badge_publish(unsigned i, bool clear) {
++    if (!muse_board || !muse_board->display_lock || !muse_board->display_unlock ||
++        !muse_board->display_lock(500)) return "BUSY";
++    if (clear) {
++        if (badge_slots[i]) memset(badge_slots[i], 0, BADGE_LEN);
++        badge_mask &= ~(1u << i);
++    } else {
++        if (!badge_slots[i]) {
++            badge_slots[i] = badge_rx.data;
++            badge_rx.data = NULL;  // first upload becomes the permanent buffer
++        } else {
++            memcpy(badge_slots[i], badge_rx.data, BADGE_LEN);
++        }
++        badge_mask |= 1u << i;
++    }
++    __atomic_add_fetch(&badge_revision, 1, __ATOMIC_RELEASE);
++    muse_board->display_unlock();
++    return clear ? "CLEAR" : "DONE";
++}
++
++static const char *badge_packet(const char *p) {
++    size_t n = strlen(p);
++    if (!strcmp(p, "X")) return "STOP";
++    if (!badge_rx.data && n == 2 && p[0] == 'C' && p[1] >= '1' && p[1] <= '3')
++        return badge_publish(p[1] - '1', true);
++    if (!badge_rx.data && n == 10 && p[0] == 'B' && p[1] >= '1' && p[1] <= '3' &&
++        badge_hex(p + 2, 8, &badge_rx.crc)) {
++        const unsigned caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
++        if (heap_caps_get_free_size(caps) < BADGE_LEN + 256 * 1024) return "RAM";
++        badge_rx.data = heap_caps_malloc(BADGE_LEN, caps);
++        if (!badge_rx.data) return "RAM";
++        badge_rx.index = p[1] - '1';
++        return "OK";
++    }
++    if (!badge_rx.data) return "INVALID";
++    uint32_t seq;
++    if (n == 3 + 2 * BADGE_STEP && p[0] == 'D' && badge_hex(p + 1, 2, &seq) &&
++        seq == badge_rx.blocks && seq < BADGE_BLOCKS) {
++        for (unsigned i = 0; i < BADGE_STEP; ++i) {
++            uint32_t v;
++            if (!badge_hex(p + 3 + 2 * i, 2, &v)) return "INVALID";
++            badge_rx.data[seq * BADGE_STEP + i] = (uint8_t)v;
++        }
++        ++badge_rx.blocks;
++        return "OK";
++    }
++    if (!strcmp(p, "E") && badge_rx.blocks == BADGE_BLOCKS) {
++        if (esp_rom_crc32_le(0, badge_rx.data, BADGE_LEN) != badge_rx.crc) return "CRC";
++        return badge_publish(badge_rx.index, false);
++    }
++    return "INVALID";
++}
++
++static void badge_command(const char *line) {
++    // The general console hook may also be called from another task.
++    if (strcmp(pcTaskGetName(NULL), "muse_serial") || !muse_console_host() ||
++        strcmp(esp_app_get_description()->version, BADGE_FW)) return;
++    const int64_t now = esp_timer_get_time();
++    char reply[80];
++    if (!strcmp(line, "B5?")) {
++        badge_drop();  // reconnect discards an interrupted transfer
++        badge_rx.session = esp_random() | 1u;
++        badge_rx.expires = now + 15000000LL;
++        snprintf(reply, sizeof(reply), "\n@B5 READY " BADGE_FW " %u %08X\n",
++                 badge_mask, (unsigned)badge_rx.session);
++    } else {
++        uint32_t token;
++        if (strncmp(line, "B5=", 3) || strlen(line) < 12 ||
++            !badge_hex(line + 3, 8, &token) || !token || token != badge_rx.session) return;
++        const char *status = now < badge_rx.expires ? badge_packet(line + 11) : "EXPIRED";
++        snprintf(reply, sizeof(reply), "\n@B5 %08X %s %u\n",
++                 (unsigned)token, status, badge_rx.blocks);
++        if (strcmp(status, "OK")) badge_drop();
++        else badge_rx.expires = now + 15000000LL;
++    }
++    // A failed ACK leaves no transfer in progress. Never log serial data.
++    if (!muse_console_write(reply, strlen(reply))) badge_drop();
++}
++// End KotoBox USB badges.
++#endif
++
+ /* Link's own console lines on the Muse console: the device session's ping,
+  * session images, the avatar face and the clock (these reach Muse), then
+  * glue_link_console's. */
+ static bool glue_console_command(const char *line) {
++#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH
++    if (!strncmp(line, "B5", 2)) {
++        badge_command(line);
++        return true;
++    }
++#endif
+ #if CONFIG_MUSE_GADGET_BLE_SESSION
+     // One link.heartbeat on the device session; the answer is on mg.session.
+     if (!strcmp(line, "session.ping")) {

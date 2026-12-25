@@ -1,0 +1,26 @@
+あいろぐ　日本語単独話者モデル・蒸留デコーダー
+Copyright 2026 ailog (adaptations and student decoder).
+話者モデル、蒸留デコーダーと独自設定は Apache License 2.0 で提供します。
+ライセンス本文は LICENSE、学習データとその他の出典は config.json を参照してください。
+
+変更点
+合成音声を使った単独話者への適応、音響モデルとボコーダーの追加学習、
+位相雑音の調整、デコーダーの蒸留、音高補正、量子化を行いました。
+
+逆瀬川さんの chibi-tts をもとにした非公式モデルです。
+chibi-tts の原型は Muhammed Nazeem さん（n4ze3m）の tiny-voca です。
+Apache License 2.0
+https://github.com/simulacra-inc/chibi-tts
+https://github.com/n4ze3m/tiny-voca
+
+蒸留用の教師には逆瀬川さんの chibi-runtime を C++ に移植した実装を使いました。
+Copyright 2026 Sakasegawa
+Apache License 2.0
+https://github.com/simulacra-inc/chibi-runtime
+
+学習文には chibi-tts corpus（CC0 1.0）を使用しました。
+https://github.com/simulacra-inc/chibi-tts/tree/862e58717ac5bc9373e6dd9b2f7b6172d6d095bf/src/chibi_tts/corpus
+
+追加の学習用音声には Aratako さんの Irodori-TTS v5-Small-MF を使用しました。
+https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF
+https://huggingface.co/simulacra-inc/chibi-tts

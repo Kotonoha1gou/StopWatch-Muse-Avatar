@@ -1,0 +1,17 @@
+{
+  "ailog": {
+    "repo": "AILogDev/chibi-tts-ailog",
+    "revision": "c40de7f23ed963e0195401d69d13c51a4cd90839",
+    "files": {
+      "LICENSE": "36dbd4235ba07efde1f88e70f553403b04a0d964892d21afbcdb28f41bcd3bd8",
+      "NOTICE": "2a3aef0dd65c317afec58d67ff4aee65a80b3438c904987bceb6d7d386a3424c",
+      "README.md": "5786016ebc9d5d8499b5181f9aac9131ce1b32917eff8131f10db9c784fc6210",
+      "SHA256SUMS": "60499e56b56fe65aa78845f6b2ccb657dc1db1914f892fb12367d4e31c2773f4",
+      "ailog-distill.bin": "6a225ebebeb0f08469e3270707eacfb6dd2747bcd2cca22ee402d01f579fd20b",
+      "ailog-distill.json": "4e0bc690f4fa5e1ef4509b78849bd9ea2736cb61b7b2a3f9c2882de0abd30bfe",
+      "config.json": "c2129b4d645d12dd876a2cd33cdfb645661266aeb7afc9f06307f0bf92c7bec1",
+      "model.safetensors": "7ae448354b37e4b193c067889c57e62bf6b75ce23807f812aa3172693eafefaa",
+      "phase.json": "ec63b90c1f4e9682c3374c6d53c7e852b72228f1e48f91c2d1f29071b2bee1af"
+    }
+  }
+}

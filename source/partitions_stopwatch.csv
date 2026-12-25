@@ -1,0 +1,10 @@
+# M5Stack StopWatch / Muse c1e974ef / single factory app / USB only
+# Name,     Type, SubType, Offset,   Size,    Flags
+nvs,        data, nvs,     0x11000,  0xC000,
+phy_init,   data, phy,     0x1F000,  0x1000,
+factory,    app,  factory, 0x20000,  0x480000,
+weights,    data, 0x50,    0x4A0000, 0x1D0000,
+decoder,    data, 0x51,    0x670000, 0x60000,
+prod_data,  data, 0x40,    0x820000, 0x1000,
+prod_bak,   data, 0x41,    0x821000, 0x1000,
+yomi,       data, 0x52,    0x830000, 0x690000,

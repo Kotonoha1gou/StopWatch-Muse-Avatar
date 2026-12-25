@@ -1,0 +1,18 @@
+{
+  "words.tsv": {
+    "url": "https://huggingface.co/simulacra-inc/chibi-yomi/resolve/d76d99c3c193db5bdd3086cb1723e80fb70749fd/words.tsv",
+    "sha256": "81fe65501b38d1428b8b23b721163d4cd80a2add9789f30fa1b66f799c0e5c3e"
+  },
+  "yomi.gguf": {
+    "url": "https://huggingface.co/simulacra-inc/chibi-yomi/resolve/d76d99c3c193db5bdd3086cb1723e80fb70749fd/chibi-runtime/chibi-yomi-int4.gguf",
+    "sha256": "a3257c28c7c8666c9918bcd59e9865098d94382af58bb515198816bade85a873"
+  },
+  "model.safetensors": {
+    "url": "https://huggingface.co/AILogDev/chibi-tts-ailog/resolve/c40de7f23ed963e0195401d69d13c51a4cd90839/model.safetensors",
+    "sha256": "7ae448354b37e4b193c067889c57e62bf6b75ce23807f812aa3172693eafefaa"
+  },
+  "ailog-distill.bin": {
+    "url": "https://huggingface.co/AILogDev/chibi-tts-ailog/resolve/c40de7f23ed963e0195401d69d13c51a4cd90839/ailog-distill.bin",
+    "sha256": "6a225ebebeb0f08469e3270707eacfb6dd2747bcd2cca22ee402d01f579fd20b"
+  }
+}

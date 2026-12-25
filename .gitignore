@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.bin
+*.elf
+*.map
+*.pem
+*.env
+.DS_Store
+private/
+build*/
+sdkconfig
